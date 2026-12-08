@@ -3592,6 +3592,12 @@ async fn report(
         .await
         .device_meta(&payload.machine_id)
         .owner;
+    // 推送正文里的会话名要跟归属者在客户端起的名字一致（见 crate::notes::display_title）。
+    // 在拿 machines 写锁之前取，免得持锁期间再去等 notes 锁。
+    let owner_notes = match &notify_owner {
+        Some(o) => crate::notes::map_for(&state, o).await,
+        None => Default::default(),
+    };
 
     let mut machines = state.machines.write().await;
     let mut was_new = false;
@@ -3710,12 +3716,10 @@ async fn report(
         // markdown 正文：设备/终端/项目/会话（两空格软换行，钉钉 markdown 才逐行断开）。
         // `{{NO}}`（format! 编译后为 `{NO}`）占位由 deliver 换成会话编号。
         let body = |t: &am_core::model::Task| -> String {
-            let title = if t.title.is_empty() {
-                t.provider_dsr.clone()
-            } else {
-                t.title.clone()
-            };
-            let title: String = title.chars().take(40).collect();
+            let title: String = crate::notes::display_title(&owner_notes, t)
+                .chars()
+                .take(40)
+                .collect();
             format!(
                 "**设备**：{dev}  \n**终端**：{}  \n**项目**：{}  \n**会话**：{{NO}}{title}",
                 t.provider_dsr, t.project_name
