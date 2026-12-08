@@ -11,12 +11,58 @@
 //! 掉线由 supervise 退避重连；凭据变更由 run 管理器 abort 重启。
 
 use std::collections::HashMap;
+use std::time::Duration;
+
+use anyhow::Context;
+use tokio::time::timeout;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::state::SharedState;
+
+// 对每个网络等待分别设限：只有外层重连循环、没有等待上限时，TCP 假活会永久困住它。
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 空闲并不代表掉线；先发 WebSocket Ping 探活，再给对端一个有界的响应窗口。
+/// 任一收到的帧都证明链路仍活着，Pong/业务帧继续交给原收帧循环处理。
+async fn next_frame<S>(
+    ws: &mut S,
+    idle: Duration,
+    probe: Duration,
+) -> anyhow::Result<Option<Message>>
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    let msg = match timeout(idle, ws.next()).await {
+        Ok(msg) => msg,
+        Err(_) => {
+            send_frame(ws, Message::Ping(b"agent-monitor-health".to_vec())).await?;
+            timeout(probe, ws.next())
+                .await
+                .context("钉钉 Stream 探活超时，丢弃失效连接并重连")?
+        }
+    };
+    msg.transpose().context("钉钉 Stream 读帧失败")
+}
+
+async fn send_frame<S>(ws: &mut S, msg: Message) -> anyhow::Result<()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    timeout(WRITE_TIMEOUT, ws.send(msg))
+        .await
+        .context("钉钉 Stream 写帧超时")??;
+    Ok(())
+}
 
 /// 后台管理器：按 registry 里配置了 Stream 的钉钉应用，各维持一条长连接；凭据变更或
 /// 配置删除时重启/停掉对应连接。
@@ -87,7 +133,10 @@ async fn connect_once(
     app_key: &str,
     app_secret: &str,
 ) -> anyhow::Result<()> {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(HTTP_TIMEOUT)
+        .build()?;
 
     // 1) 拿网关连接端点 + ticket
     let open: Value = client
@@ -116,15 +165,17 @@ async fn connect_once(
     let url = format!("{endpoint}?ticket={}", crate::dingtalk::urlencode(ticket));
 
     // 2) 建 WebSocket
-    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await?;
+    let (mut ws, _) = timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(&url))
+        .await
+        .context("钉钉 Stream WebSocket 握手超时")??;
     tracing::info!("钉钉 Stream 已连接 user={user}");
 
     // 3) 收帧循环（读/回在同一流上顺序处理；耗时的回复另起任务，不挡 ping）
-    while let Some(msg) = ws.next().await {
-        let text = match msg? {
+    while let Some(msg) = next_frame(&mut ws, IDLE_TIMEOUT, PROBE_TIMEOUT).await? {
+        let text = match msg {
             Message::Text(t) => t,
             Message::Ping(p) => {
-                ws.send(Message::Pong(p)).await?;
+                send_frame(&mut ws, Message::Pong(p)).await?;
                 continue;
             }
             Message::Close(_) => break,
@@ -152,7 +203,7 @@ async fn connect_once(
                     "headers": { "contentType": "application/json", "messageId": message_id, "topic": "pong" },
                     "data": data
                 });
-                ws.send(Message::Text(pong.to_string())).await?;
+                send_frame(&mut ws, Message::Text(pong.to_string())).await?;
             }
             // 网关要求断开（会给新连接）：跳出去重连
             ("SYSTEM", "disconnect") => break,
@@ -358,7 +409,23 @@ async fn connect_once(
                             .await
                         {
                             Ok(resp) => {
-                                tracing::info!("钉钉 Stream 已回发 http={}", resp.status())
+                                let status = resp.status();
+                                match resp.json::<Value>().await {
+                                    Ok(body)
+                                        if status.is_success()
+                                            && body.get("errcode").and_then(Value::as_i64)
+                                                == Some(0) =>
+                                    {
+                                        tracing::info!("钉钉 Stream 已回发 http={status}");
+                                    }
+                                    Ok(body) => tracing::warn!(
+                                        "钉钉 Stream 回发被拒绝 http={status} errcode={:?}",
+                                        body.get("errcode")
+                                    ),
+                                    Err(_) => tracing::warn!(
+                                        "钉钉 Stream 回发响应无有效 JSON http={status}"
+                                    ),
+                                }
                             }
                             Err(e) => tracing::warn!("钉钉 Stream 回发失败: {e}"),
                         }
@@ -394,7 +461,7 @@ where
         "message": "OK",
         "data": "{}"
     });
-    ws.send(Message::Text(ack.to_string())).await?;
+    send_frame(ws, Message::Text(ack.to_string())).await?;
     Ok(())
 }
 
@@ -546,6 +613,123 @@ pub(crate) fn unique_name(existing: &[crate::state::BotPendingFile], name: &str)
             return cand;
         }
         i += 1;
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::{accept_async, client_async};
+
+    async fn pair() -> (
+        tokio_tungstenite::WebSocketStream<TcpStream>,
+        tokio_tungstenite::WebSocketStream<TcpStream>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            accept_async(tcp).await.unwrap()
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (client, _) = client_async("ws://localhost/", tcp).await.unwrap();
+        (client, server.await.unwrap())
+    }
+
+    // TCP 保持打开但服务端不再读写：必须退出，交回 supervise 重连。
+    #[tokio::test]
+    async fn silent_open_socket_times_out() {
+        let (mut client, _silent_server) = pair().await;
+        let result = timeout(
+            Duration::from_secs(2),
+            next_frame(
+                &mut client,
+                Duration::from_millis(20),
+                Duration::from_millis(100),
+            ),
+        )
+        .await
+        .expect("假活连接不能无限等");
+        assert!(result.unwrap_err().to_string().contains("探活超时"));
+    }
+
+    // 没有业务消息时，健康连接仍能以 Pong 通过探活。
+    #[tokio::test]
+    async fn idle_healthy_socket_answers_probe() {
+        let (mut client, mut server) = pair().await;
+        let responder = tokio::spawn(async move {
+            assert!(matches!(
+                server.next().await.unwrap().unwrap(),
+                Message::Ping(_)
+            ));
+            server.flush().await.unwrap(); // tungstenite 自动排入 Pong
+            server
+        });
+        let msg = timeout(
+            Duration::from_secs(2),
+            next_frame(
+                &mut client,
+                Duration::from_millis(20),
+                Duration::from_secs(1),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(matches!(msg, Message::Pong(_)));
+        let _server = responder.await.unwrap();
+    }
+
+    // 探活期间到达的指令也必须交给业务循环，不能被 watchdog 吞掉。
+    #[tokio::test]
+    async fn message_during_probe_is_preserved() {
+        let (mut client, mut server) = pair().await;
+        let responder = tokio::spawn(async move {
+            assert!(matches!(
+                server.next().await.unwrap().unwrap(),
+                Message::Ping(_)
+            ));
+            // 先把自动 Pong 清掉，下一帧发真正的指令。
+            server.flush().await.unwrap();
+            server.send(Message::Text("会话".into())).await.unwrap();
+            server
+        });
+        let first = next_frame(
+            &mut client,
+            Duration::from_millis(20),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(first, Message::Pong(_)));
+        let msg = next_frame(&mut client, Duration::from_secs(1), Duration::from_secs(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg, Message::Text("会话".into()));
+        let _server = responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_close_returns_without_waiting_for_probe() {
+        let (mut client, mut server) = pair().await;
+        server.close(None).await.unwrap();
+        let msg = timeout(
+            Duration::from_secs(1),
+            next_frame(
+                &mut client,
+                Duration::from_secs(60),
+                Duration::from_secs(30),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(matches!(msg, Message::Close(_)));
     }
 }
 
