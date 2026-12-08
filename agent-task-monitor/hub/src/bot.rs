@@ -450,17 +450,14 @@ async fn sticky_label(state: &SharedState, username: &str, no: u32) -> String {
     let Ok(task_id) = resolve_task(state, username, &no.to_string()).await else {
         return format!("{no} 号（该会话可能已结束）");
     };
+    let notes = crate::notes::map_for(state, username).await;
     state
         .tasks_for(username)
         .await
         .into_iter()
         .find(|t| t.id == task_id)
         .map(|t| {
-            let s = if t.title.is_empty() {
-                t.provider_dsr.clone()
-            } else {
-                t.title.clone()
-            };
+            let s = crate::notes::display_title(&notes, &t);
             format!("{no} 号（{} · {}）", t.project_name, one_line(&s, 24))
         })
         .unwrap_or_else(|| format!("{no} 号"))
@@ -689,13 +686,19 @@ async fn monitor_start(
 /// 把一个会话描述成「会话 N（标题）」，用于监控开始/停止的回执。
 async fn session_label(state: &SharedState, username: &str, task_id: &str) -> String {
     let n = session_number(state, username, task_id).await;
+    let notes = crate::notes::map_for(state, username).await;
     let title = state
         .tasks_for(username)
         .await
         .into_iter()
         .find(|t| t.id == task_id)
         .map(|t| {
-            if !t.title.is_empty() {
+            if let Some(n) = notes
+                .get(&crate::slots::anchor_of(&t))
+                .filter(|n| !n.is_empty())
+            {
+                n.clone()
+            } else if !t.title.is_empty() {
                 t.title
             } else if !t.prompt.is_empty() {
                 t.prompt
@@ -1136,6 +1139,7 @@ async fn list_sessions(state: &SharedState, username: &str) -> String {
     }
     // 当前连续对话锁定的号位：列表里标出来，免得「不带 # 直接发」时不知道会进哪个终端
     let sticky = crate::slots::sticky_of(state, username).await;
+    let notes = crate::notes::map_for(state, username).await;
     let mut lines = vec![format!("共 {} 个活跃会话：", tasks.len())];
     let mut cur_dev = String::new();
     let mut cur_group = String::new(); // 终端·项目 子分组
@@ -1151,12 +1155,7 @@ async fn list_sessions(state: &SharedState, username: &str) -> String {
             lines.push(format!("  〔{group}〕"));
         }
         // 子标题里已带终端·项目，行内只留状态 + 会话标题
-        let title = if t.title.is_empty() {
-            t.provider_dsr.clone()
-        } else {
-            t.title.clone()
-        };
-        let title = one_line(&title, 24);
+        let title = one_line(&crate::notes::display_title(&notes, t), 24);
         // 同排队列表：标记紧跟序号，不挂行尾。标题被 one_line 截到 24 字，长短仍不一，
         // 行尾的「← 当前」位置飘忽、扫不出来；序号后的位置固定，emoji 自带颜色。
         let mark = if sticky == Some(*no) { "👉 " } else { "" };
@@ -1785,17 +1784,14 @@ async fn lock_session(state: &SharedState, username: &str, arg: &str) -> String 
         return "请给会话号位，如「#2」。发「会话」看号位。".to_string();
     };
     crate::slots::set_sticky(state, username, n).await;
+    let notes = crate::notes::map_for(state, username).await;
     let title = state
         .tasks_for(username)
         .await
         .into_iter()
         .find(|t| t.id == task_id)
         .map(|t| {
-            let s = if t.title.is_empty() {
-                t.provider_dsr.clone()
-            } else {
-                t.title.clone()
-            };
+            let s = crate::notes::display_title(&notes, &t);
             format!("（{} · {}）", t.project_name, one_line(&s, 20))
         })
         .unwrap_or_default();
@@ -2145,18 +2141,14 @@ async fn list_queued(state: &SharedState, username: &str, arg: &str) -> String {
     }
     // 汇总：按「会话」号位遍历，列出各会话的排队
     let tasks = sorted_active_tasks(state, username).await;
+    let notes = crate::notes::map_for(state, username).await;
     let mut out: Vec<String> = Vec::new();
     for (t, no) in tasks.iter() {
         if let Some((hub_pending, term_q)) = read_queue(state, username, &t.id).await {
             let mut list = term_q.clone();
             list.extend(hub_pending);
             if !list.is_empty() {
-                let title = if t.title.is_empty() {
-                    t.provider_dsr.clone()
-                } else {
-                    t.title.clone()
-                };
-                let title = one_line(&title, 20);
+                let title = one_line(&crate::notes::display_title(&notes, t), 20);
                 out.push(format!("【{}. {}】{} 条：", no, title, list.len()));
                 for (n, x) in list.iter().enumerate() {
                     out.push(format!("  {}. {}", n + 1, x));

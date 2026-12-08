@@ -348,17 +348,14 @@ async fn list_sessions(state: &SharedState, user: &str) -> Result<String, String
     if tasks.is_empty() {
         return Ok("当前没有活跃会话。".into());
     }
+    let notes = crate::notes::map_for(state, user).await;
     let mut lines = vec![format!("共 {} 个活跃会话：", tasks.len())];
     for (t, no) in &tasks {
         let queued = crate::bot::read_queue(state, user, &t.id)
             .await
             .map(|(hub, term)| hub.len() + term.len())
             .unwrap_or(0);
-        let title = if t.title.is_empty() {
-            t.provider_dsr.clone()
-        } else {
-            t.title.clone()
-        };
+        let title = crate::notes::display_title(&notes, t);
         lines.push(format!(
             "[{no}] {} · {} · {} —— {}{}",
             t.hostname,

@@ -158,9 +158,60 @@ pub async fn map_for(state: &SharedState, user: &str) -> HashMap<String, String>
         .unwrap_or_default()
 }
 
+/// 会话对外显示的名字：起过名字用名字，否则自动标题，再否则终端名（provider_dsr）。
+///
+/// 网页/移动端拿到 `note` 字段后自己按「note ?? title」渲染；hub 自己拼文案的地方
+/// （钉钉机器人回执、钉钉状态推送、MCP 会话列表）**都必须走这里**，不能直接读 `t.title` ——
+/// 否则用户在客户端改了名，钉钉里还是旧的自动标题。
+pub fn display_title(notes: &HashMap<String, String>, t: &am_core::model::Task) -> String {
+    if let Some(n) = notes
+        .get(&crate::slots::anchor_of(t))
+        .filter(|n| !n.is_empty())
+    {
+        return n.clone();
+    }
+    if t.title.is_empty() {
+        t.provider_dsr.clone()
+    } else {
+        t.title.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn task(title: &str) -> am_core::model::Task {
+        let mut t: am_core::model::Task = serde_json::from_value(serde_json::json!({
+            "id": "s1", "provider": "claude", "project": "/p", "projectName": "p",
+            "prompt": "", "lastAction": "", "status": "idle", "statusDsr": "等待输入",
+            "providerDsr": "Claude Code", "ideDsr": "—", "pid": null,
+            "startedAt": null, "lastActiveAt": null, "mtimeMs": 0, "lineCount": 0,
+            "version": null, "gitBranch": null, "process": null
+        }))
+        .unwrap();
+        t.title = title.into();
+        t
+    }
+
+    /// 客户端改了名，钉钉/推送/MCP 拼文案时必须显示新名字，而不是自动标题
+    #[test]
+    fn display_title_prefers_note() {
+        let t = task("自动标题");
+        let anchor = crate::slots::anchor_of(&t);
+        let notes = HashMap::from([(anchor, "支付重构".to_string())]);
+        assert_eq!(display_title(&notes, &t), "支付重构");
+        assert_eq!(
+            display_title(&HashMap::new(), &t),
+            "自动标题",
+            "没起名回落到 title"
+        );
+        assert_eq!(
+            display_title(&HashMap::new(), &task("")),
+            "Claude Code",
+            "title 也空回落到终端名"
+        );
+    }
 
     fn note(text: &str, at: u64) -> SessionNote {
         SessionNote {
