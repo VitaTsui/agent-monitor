@@ -1505,21 +1505,36 @@ async fn queue_pending_file(
         .get_mut(&task.machine_id)
         .ok_or("会话所属设备已离线")?;
     let wants_result = crate::server::agent_reports_file_path(&entry.version);
-    entry.pending_files.push_back(am_core::model::FileTransfer {
-        dir,
-        filename: safe.clone(),
-        content_b64: B64.encode(&bytes),
-        // 钉钉转发的附件一律整份下发：走的是钉钉自己的下载接口，文件已完整落在 hub 内存里，
-        // 再切片没有意义（切片是为了让**上行**的大文件不必一次性穿过 hub）。
-        chunk_index: 0,
-        chunk_total: 0,
-        // 空 = 不要求回报（旧客户端反序列化时本就取默认空串，发了也没人回）
-        transfer_id: if wants_result {
-            transfer_id.clone()
-        } else {
-            String::new()
-        },
-    });
+    // 大附件按 FILE_PIECE_BYTES 切片下发：下发捎在客户端上报的响应体里，客户端只等 5 秒，
+    // 一份十几 MB 的附件整个塞进去，客户端永远读不完、永远不确认，整条下发通道就堵死了
+    // （见 crate::state::FILE_PIECE_BYTES）。旧客户端不认分片（会把每片当整份覆盖写），
+    // 只能整份发。
+    let pieces: Vec<&[u8]> = if bytes.len() > crate::state::FILE_PIECE_BYTES
+        && crate::server::agent_supports_chunked(&entry.version)
+    {
+        bytes.chunks(crate::state::FILE_PIECE_BYTES).collect()
+    } else {
+        vec![&bytes[..]]
+    };
+    let total = pieces.len() as u32;
+    for (i, piece) in pieces.into_iter().enumerate() {
+        let last = i as u32 + 1 == total;
+        entry.pending_files.push_back(am_core::model::FileTransfer {
+            dir: dir.clone(),
+            filename: safe.clone(),
+            content_b64: B64.encode(piece),
+            chunk_index: i as u32,
+            // 1 片就是整份（客户端把 0/1 都当非分片）
+            chunk_total: if total > 1 { total } else { 0 },
+            // 空 = 不要求回报（旧客户端反序列化时本就取默认空串，发了也没人回）。
+            // 分片时只挂在最后一片：客户端在最后一片落完才回报，与网页分片上传同一口径。
+            transfer_id: if wants_result && last {
+                transfer_id.clone()
+            } else {
+                String::new()
+            },
+        });
+    }
     Ok(QueuedFile {
         machine_id: task.machine_id,
         transfer_id: if wants_result {

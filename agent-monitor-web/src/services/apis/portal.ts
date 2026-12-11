@@ -448,13 +448,16 @@ export const controlPortalTask = async (
 
 // 向会话发布任务（注入一行输入）
 /**
- * 分片粒度（5MB）。与 hub 的 UPLOAD_BODY_LIMIT（12MB）配套 —— 单片加上 multipart
- * 边界与其它字段留足富余。
+ * 分片粒度（2MB），与 hub 的 FILE_PIECE_BYTES 一致。
+ *
+ * 决定它的是**下行**：hub 把每一片原样捎在客户端上报的响应体里，客户端整轮只等 5 秒。
+ * 5MB 一片 base64 后近 7MB，链路稍慢就读不完 → 客户端不确认 → hub 反复重发同一批，
+ * 整条下发通道被堵死。2MB（base64 约 2.7MB）留足余量。
  *
  * 不切得更小是因为每片都是一次完整往返（鉴权、multipart 解析、base64、入队），
  * 片太多时这些固定开销会盖过传输本身。
  */
-export const UPLOAD_CHUNK_SIZE = 5 * 1024 * 1024;
+export const UPLOAD_CHUNK_SIZE = 2 * 1024 * 1024;
 
 export const sendPortalInput = async (
   id: string,

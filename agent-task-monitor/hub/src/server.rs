@@ -25,8 +25,8 @@ const REPORT_BODY_LIMIT: usize = 32 * 1024 * 1024;
 /// 此前这个路由没设过 limit，吃的是 axum 默认的 **2MB** —— 传张大点的截图都会被拒，
 /// 而错误只是一个干巴巴的 413，前端看着像"上传失败"，根本猜不到是体积卡的。
 ///
-/// 定 12MB 是配合前端 5MB 的分片粒度（见 web 的 UPLOAD_CHUNK_SIZE）：单片 5MB 加上
-/// multipart 边界与其它字段绰绰有余，也给非分片路径的中等文件留了空间。
+/// 前端分片粒度现在是 2MB（见 web 的 UPLOAD_CHUNK_SIZE 与 crate::state::FILE_PIECE_BYTES），
+/// 仍保留 12MB：浏览器里缓存着的旧前端还会按 5MB 一片上传，不能把它们直接 413 掉。
 /// 不往更大放是因为 hub 会把整片读进内存再 base64（膨胀 1/3），上限就是并发上传时的
 /// 内存底数。
 const UPLOAD_BODY_LIMIT: usize = 12 * 1024 * 1024;
@@ -568,7 +568,7 @@ const CHUNKED_UPLOAD_MIN_VER: (u32, u32, u32) = (0, 10, 5);
 ///
 /// 版本号解析不出来时按「不支持」处理：宁可让大文件走不通、给出明确提示，也不能赌 ——
 /// 赌错的代价是文件被静默写坏，而用户还以为传成功了。
-fn agent_supports_chunked(ver: &str) -> bool {
+pub(crate) fn agent_supports_chunked(ver: &str) -> bool {
     let mut it = ver.trim().trim_start_matches('v').split('.');
     let parse = |x: Option<&str>| -> Option<u32> {
         // 容忍 "0.10.5-beta1" 这类后缀：只取前导数字
