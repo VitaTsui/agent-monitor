@@ -200,6 +200,41 @@ impl Delivery {
     }
 }
 
+/// 下发文件的单片上限（原始字节）。整份入队的文件（钉钉附件）超过它就切片，
+/// 网页上传的分片粒度也按它定（见 web 的 UPLOAD_CHUNK_SIZE）。
+///
+/// 下发是捎在客户端上报的**响应体**里的，客户端整轮请求只等
+/// [`am_core::heartbeat::REQUEST_TIMEOUT_SECS`]（5s），读响应体也算在内。2MB 原文
+/// base64 后约 2.7MB，线上链路实测约 1.4MB/s，2 秒内能读完，留够余量。
+pub const FILE_PIECE_BYTES: usize = 2 * 1024 * 1024;
+
+/// 单批下发里文件内容（base64）的总预算。超出的文件留在队列里，下一批再发。
+///
+/// 不设预算时，排队的文件会被一次性塞进同一批：客户端 5 秒内读不完响应体 → 不确认 →
+/// hub 原样重发同一批 → 永远读不完，后面所有命令、文件都被堵死（线上 0.12.43 出过：
+/// 5 个文件一批，连续重发 180 次，直到客户端重启作废才通）。
+const DELIVERY_FILE_BUDGET_B64: usize = 4 * 1024 * 1024;
+
+/// 按 [`DELIVERY_FILE_BUDGET_B64`] 从队头取文件，保持 FIFO（同一文件的分片必须按序到达）。
+///
+/// 队头那个**总是放行**，哪怕它自己就超预算（旧前端缓存里还是 5MB 分片）：
+/// 宁可这一批大一点，也不能让它永远排不出去。
+fn take_files(
+    queue: &mut VecDeque<am_core::model::FileTransfer>,
+) -> Vec<am_core::model::FileTransfer> {
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    while let Some(f) = queue.front() {
+        let n = f.content_b64.len();
+        if !out.is_empty() && used + n > DELIVERY_FILE_BUDGET_B64 {
+            break;
+        }
+        used += n;
+        out.extend(queue.pop_front());
+    }
+    out
+}
+
 fn next_delivery_seq() -> u64 {
     static SEQ: std::sync::LazyLock<std::sync::atomic::AtomicU64> =
         std::sync::LazyLock::new(|| std::sync::atomic::AtomicU64::new(now_secs() * 1000));
@@ -281,7 +316,7 @@ impl MachineEntry {
             seq: 0,
             boot: 0,
             commands: self.pending.drain(..).collect(),
-            files: self.pending_files.drain(..).collect(),
+            files: take_files(&mut self.pending_files),
             dir_queries: self.pending_dir.drain(..).collect(),
             fs_ops: self.pending_fsop.drain(..).collect(),
             file_fetches: self.pending_file_fetch.drain(..).collect(),
@@ -1263,6 +1298,54 @@ mod delivery_tests {
         // 启动标识变了：宁丢不重
         assert!(e.next_delivery("m", ack(8, 0)).is_empty());
         assert!(e.inflight.is_none());
+    }
+
+    fn file(name: &str, b64_len: usize) -> am_core::model::FileTransfer {
+        am_core::model::FileTransfer {
+            dir: "/d".into(),
+            filename: name.into(),
+            content_b64: "A".repeat(b64_len),
+            chunk_index: 0,
+            chunk_total: 0,
+            transfer_id: String::new(),
+        }
+    }
+
+    /// 排队的文件超出单批预算：分批发、保持顺序，客户端每批都能在超时内读完
+    #[test]
+    fn files_are_split_across_batches_by_budget() {
+        let mut e = MachineEntry::new("h".into(), "macos".into(), "0".into());
+        let third = DELIVERY_FILE_BUDGET_B64 / 3 + 1;
+        for n in ["a", "b", "c", "d", "e"] {
+            e.pending_files.push_back(file(n, third));
+        }
+        let mut got: Vec<Vec<String>> = Vec::new();
+        let mut seq = 0;
+        loop {
+            let d = e.next_delivery("m", ack(7, seq));
+            if d.is_empty() {
+                break;
+            }
+            let total: usize = d.files.iter().map(|f| f.content_b64.len()).sum();
+            assert!(total <= DELIVERY_FILE_BUDGET_B64, "单批超预算：{total}");
+            got.push(d.files.iter().map(|f| f.filename.clone()).collect());
+            seq = d.seq;
+        }
+        assert_eq!(got, vec![vec!["a", "b"], vec!["c", "d"], vec!["e"]]);
+    }
+
+    /// 单个文件自己就超预算（旧前端的 5MB 分片）：独占一批也要发出去，不能永远卡在队头
+    #[test]
+    fn oversized_file_still_goes_alone() {
+        let mut e = MachineEntry::new("h".into(), "macos".into(), "0".into());
+        e.pending_files
+            .push_back(file("big", DELIVERY_FILE_BUDGET_B64 * 2));
+        e.pending_files.push_back(file("small", 10));
+        let d1 = e.next_delivery("m", ack(7, 0));
+        assert_eq!(d1.files.len(), 1);
+        assert_eq!(d1.files[0].filename, "big");
+        let d2 = e.next_delivery("m", ack(7, d1.seq));
+        assert_eq!(d2.files[0].filename, "small");
     }
 
     #[test]
