@@ -126,7 +126,41 @@ ios = Image.new("RGB", base.size, "#18181b")
 ios.paste(base, mask=base.split()[3])
 save(ios, "mobile-app/ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png")
 
+# 开屏图：浅底 + 居中的应用图标（边长占短边 18%）。
+#
+# 开屏图里嵌的就是应用图标，必须和它从同一个源生成。此前这里不管开屏图，换新图标时
+# 应用图标全换了，iOS / Android 的开屏却一直停在最早那版青色渐变图标上。
+#
+# 底色不用图标的 BG：它要和 capacitor.config.json 的 backgroundColor、首屏网页底色一致，
+# 否则开屏淡出到网页那一下会闪一块色。
+SPLASH_BG = "#f4fafb"
+SPLASH_RATIO = 0.18
+
+
+def splash(w: int, h: int) -> "Image.Image":
+    canvas = Image.new("RGB", (w, h), SPLASH_BG)
+    icon = render(round(min(w, h) * SPLASH_RATIO))
+    canvas.paste(icon, ((w - icon.width) // 2, (h - icon.height) // 2), icon)
+    return canvas
+
+
+# 1x/2x/3x 三份同一张 2732 方图（Contents.json 就是这么登记的），LaunchScreen 按 aspectFill 铺满
+ios_splash = splash(2732, 2732)
+for name in ["splash-2732x2732.png", "splash-2732x2732-1.png", "splash-2732x2732-2.png"]:
+    save(ios_splash, f"mobile-app/ios/App/App/Assets.xcassets/Splash.imageset/{name}")
+
 print("Android")
+# 尺寸沿用 Capacitor 生成的那套：方图按密度，横竖屏统一 960x540 / 540x960
+android_splash = {
+    "drawable": (480, 480), "drawable-hdpi": (480, 480), "drawable-xhdpi": (720, 720),
+    "drawable-xxhdpi": (960, 960), "drawable-xxxhdpi": (1280, 1280),
+}
+for dens in ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"]:
+    android_splash[f"drawable-land-{dens}"] = (960, 540)
+    android_splash[f"drawable-port-{dens}"] = (540, 960)
+for d, (w, h) in android_splash.items():
+    save(splash(w, h), f"mobile-app/android/app/src/main/res/{d}/splash.png")
+
 for d, s in {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}.items():
     p = f"mobile-app/android/app/src/main/res/mipmap-{d}"
     img = render(s)

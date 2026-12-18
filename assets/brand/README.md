@@ -20,8 +20,10 @@ python3 assets/brand/build-icons.py
 | --- | --- |
 | web | `agent-monitor-web/public/` 下 favicon.ico / favicon.svg / apple-touch-icon.png / pwa-192.png / pwa-512.png |
 | 客户端（Tauri） | `agent-task-monitor/client/icons/` 下 32x32 / 128x128 / 128x128@2x / icon.png / icon.ico / icon.icns |
-| iOS | `mobile-app/ios/.../AppIcon-512@2x.png`（1024×1024，**不含 alpha**，App Store 要求） |
-| Android | 五档 mipmap 的 ic_launcher / _round / _foreground，以及 `drawable-v24/ic_launcher_foreground.xml` |
+| iOS | `mobile-app/ios/.../AppIcon-512@2x.png`（1024×1024，**不含 alpha**，App Store 要求）；开屏图 `Splash.imageset/splash-2732x2732*.png` |
+| Android | 五档 mipmap 的 ic_launcher / _round / _foreground，以及 `drawable-v24/ic_launcher_foreground.xml`；开屏图 `drawable*/splash.png`（15 个） |
+
+开屏图 = `#f4fafb` 浅底 + 居中应用图标（占短边 18%），底色与 `capacitor.config.json` 的 `backgroundColor` 一致。
 
 ## macOS 的图标必须留白
 
